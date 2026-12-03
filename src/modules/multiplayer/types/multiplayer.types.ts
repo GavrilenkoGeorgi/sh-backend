@@ -51,6 +51,7 @@ export interface InvitableUser {
   userId: string
   username: string
   online: boolean
+  lastSeenAt?: string
 }
 
 export interface OutgoingInvitePayload {
