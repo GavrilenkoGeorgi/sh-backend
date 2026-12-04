@@ -233,7 +233,7 @@ class InviteService {
         name: { $regex: `^${escapeRegex(searchPrefix)}`, $options: 'i' },
       }),
     })
-      .select('name')
+      .select('name lastSeenAt')
       // users without lastSeenAt sort last, newest registrations first
       .sort(hasSearch ? { name: 1 } : { lastSeenAt: -1, createdAt: -1 })
       .limit(INVITABLE_USERS_LIMIT)
@@ -246,6 +246,7 @@ class InviteService {
         userId: user._id.toString(),
         username: user.name,
         online: presenceService.isUserOnline(user._id.toString()),
+        lastSeenAt: user.lastSeenAt?.toISOString() ?? '',
       }))
       .filter((user) => !onlineUserIds.has(user.userId))
 
