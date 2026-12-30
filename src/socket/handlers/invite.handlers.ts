@@ -159,7 +159,7 @@ export function registerInviteHandlers(io: Server, socket: Socket): void {
   })
 }
 
-// TODO: emitToUser is duplicated in presence.handlers.ts and multiplayerController.ts, extract a shared helper into src/socket/services/
+// TODO: same as emitToUser in src/socket/services/emit.ts, replace this copy with the shared helper
 // emit an event to all active sockets of a given user
 function emitToUser(
   io: Server,

@@ -2,7 +2,7 @@ import { Schema, model, type Document, type Types } from 'mongoose'
 
 import type {
   ScoreCategory,
-  GameEndReason,
+  PersistedGameEndReason,
   MultiplayerScoreCard,
 } from '../types/multiplayer.types'
 
@@ -13,7 +13,7 @@ export interface MultiplayerResultDocument extends Document {
   playerId: string
   opponentId: string
   outcome: MultiplayerResultOutcome
-  reason: GameEndReason
+  reason: PersistedGameEndReason
   finalScore: number
   opponentScore: number
   scoreCard: MultiplayerScoreCard
@@ -39,7 +39,12 @@ const MultiplayerResultSchema = new Schema<MultiplayerResultDocument>(
     },
     reason: {
       type: String,
-      enum: ['completed', 'opponent_disconnected', 'school_incomplete'],
+      enum: [
+        'completed',
+        'opponent_disconnected',
+        'school_incomplete',
+        'forfeit',
+      ],
       required: true,
     },
     finalScore: { type: Number, required: true },

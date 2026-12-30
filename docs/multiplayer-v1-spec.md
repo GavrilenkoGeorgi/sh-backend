@@ -33,7 +33,9 @@ This file should exist in both the frontend and backend repositories and stay ma
 - Server validates turn structure and basic legality only
 - Server is authoritative for turn order and game progression
 - Server broadcasts updated game state after each completed turn
-- If a player disconnects during an active game, the game ends immediately
+- If a player disconnects during an active game, the game is kept for a short grace period and abandoned only if they do not return
+- A player can leave an active game on purpose (forfeit), the opponent wins
+- A returning player can resume the same active game or receive the final result
 - Final multiplayer results are persisted
 - School phase: each player must save all 6 school categories before game categories become available
 - If a player cannot score any school category at max rolls, the game ends immediately with that player losing
@@ -43,7 +45,7 @@ This file should exist in both the frontend and backend repositories and stay ma
 - Matchmaking
 - Spectators
 - In-game chat
-- Reconnect/resume active game
+- Restoring the in-progress turn (dice, held dice, rolls left) after a reconnect
 - Live syncing of every roll or dice selection
 - Server-authoritative score calculation
 - Anti-cheat beyond basic validation
@@ -97,7 +99,8 @@ Instead:
 12. Backend switches turn and broadcasts updated state
 13. Repeat until all categories are used by both players
 14. Backend computes winner, saves result, and emits game end
-15. If any player disconnects during active game, game ends immediately
+15. If a player leaves on purpose (`game:forfeit`), the game ends immediately and the opponent wins
+16. If a player disconnects during an active game, the opponent is told they are away. The game is abandoned only if the player does not return (`game:sync`) within the grace period
 
 ---
 
@@ -139,8 +142,16 @@ type InviteStatus =
 ## Game end reason
 
 ```ts
-type GameEndReason = 'completed' | 'opponent_disconnected' | 'school_incomplete'
+type GameEndReason =
+  | 'completed'
+  | 'opponent_disconnected'
+  | 'school_incomplete'
+  | 'forfeit'
+  | 'connection_lost'
 ```
+
+`connection_lost` is only sent in reply to `game:sync`, to a player whose own
+disconnect caused the game to be abandoned. It is never stored in a result.
 
 ---
 
@@ -315,7 +326,60 @@ interface GameStateUpdatedPayload {
 }
 ```
 
-### Server -> Client (both users or remaining user)
+### Client -> Server
+
+Event:
+
+```ts
+'game:forfeit'
+```
+
+Payload:
+
+```ts
+interface GameForfeitPayload {
+  gameId: string
+}
+```
+
+### Client -> Server
+
+Event:
+
+```ts
+'game:sync'
+```
+
+Payload:
+
+```ts
+interface GameSyncPayload {
+  gameId: string
+}
+```
+
+Sent right after every socket `connect` if the client believes it has an active game.
+
+### Server -> Client (the opponent, or the syncing socket)
+
+Event:
+
+```ts
+'game:opponent-status'
+```
+
+Payload:
+
+```ts
+interface GameOpponentStatusPayload {
+  gameId: string
+  status: 'away' | 'returned'
+  // ISO date, only for 'away'
+  graceEndsAt?: string
+}
+```
+
+### Server -> Client (both users, remaining user or syncing socket)
 
 Event:
 
@@ -462,7 +526,7 @@ interface MultiplayerGameState {
   players: Record<string, MultiplayerPlayerState>
 
   winnerId?: string | null
-  endedReason?: 'completed' | 'disconnect' | 'school-incomplete'
+  endedReason?: 'completed' | 'disconnect' | 'school-incomplete' | 'forfeit'
 }
 ```
 
@@ -505,7 +569,7 @@ interface MultiplayerGameDocument {
   moves: TurnMoveRecord[]
 
   winnerId?: string | null
-  endedReason?: 'completed' | 'disconnect'
+  endedReason?: 'completed' | 'disconnect' | 'school-incomplete' | 'forfeit'
 
   createdAt: Date
   updatedAt: Date
@@ -846,22 +910,78 @@ The frontend should treat `game:ended` as final and exit the active multiplayer 
 
 ---
 
-# Disconnect Rules (V1)
+# Forfeit Rules
 
-If a player disconnects while in an active multiplayer game:
+A player can leave an active game on purpose by emitting `game:forfeit`.
 
-1. Find active game(s) for that user
-2. Set `status = 'abandoned'`
-3. Set `endedReason = 'disconnect'`
-4. Optionally set `winnerId` to the remaining connected player
-   - Recommended for V1: remaining player wins
-5. Persist final game state
-6. Emit `game:ended` to the remaining connected player with:
-   - `reason = 'opponent_disconnected'`
+On `game:forfeit`:
+
+1. Validate:
+   - game exists
+   - sender belongs to the game
+   - it does NOT need to be the sender's turn
+2. If the game is not `active`, ignore the event without emitting anything (duplicate or late forfeit)
+3. Set `status = 'finished'`
+4. Set `winnerId = opponentId` (the player who did NOT forfeit)
+5. Set `endedReason = 'forfeit'`
+6. Persist final result
+7. Emit `game:ended` to both players with `reason = 'forfeit'`
+8. Clear any disconnect grace timers of the game
 
 IMPORTANT:
-V1 does NOT support reconnect/resume.
-A disconnect during active game always ends the game.
+
+- The status change is atomic (the update only matches an `active` game), so when a forfeit races a normal game end or a disconnect expiry, the first one wins and the other is ignored.
+- A forfeit ends the game before the socket closes, so the later `disconnect` finds no active game and does nothing.
+- If the forfeit event is lost and only the disconnect arrives, the disconnect rules below apply.
+
+---
+
+# Disconnect Rules (V1)
+
+A disconnect does not end the game immediately. The player gets a grace period to return.
+
+On socket `disconnect`:
+
+1. Ignore if the user still has another connected socket (a user is online while at least one socket is connected)
+2. Find the user's `active` game(s). If none, do nothing
+3. Do NOT end the game. Start a timer of `MULTIPLAYER_RECONNECT_GRACE_MS` (env, default `60000`) per game and per player
+4. Emit `game:opponent-status` to the opponent with `status = 'away'` and `graceEndsAt`
+
+If the timer fires and the player did not return:
+
+1. Set `status = 'abandoned'`
+2. Set `endedReason = 'disconnect'`
+3. Set `winnerId` to the remaining player
+4. Persist final game state
+5. Emit `game:ended` to the remaining player with:
+   - `reason = 'opponent_disconnected'`
+6. Clear the other player's timer if there is one
+
+Rules:
+
+- The opponent may keep playing during the grace period. If it is the away player's turn the game just waits
+- If both players are away, each has its own timer. The first one to expire loses, the second finds the game not active and is ignored
+- A game ending any other way (completed, school failure, forfeit) clears the timers of that game
+- Timers are in memory. On a server restart active games are left as they are (accepted for V1)
+- The in-progress turn (dice, held dice, rolls left) is client-only and is not restored after a resume
+
+## Resume with `game:sync`
+
+On `game:sync`:
+
+1. Validate the sender is one of the game's players, otherwise emit `game:error`. Same for a game that does not exist
+2. Game is `active`:
+   - join the sending socket to the game room (`game:<gameId>`)
+   - cancel the user's grace timer. If one was running, emit `game:opponent-status` with `status = 'returned'` to the opponent
+   - emit `game:state-updated` to the sender only, with the full current `gameState`
+   - if the opponent is currently away, emit `game:opponent-status` with `status = 'away'` to the sender
+3. Game is `finished` or `abandoned`: emit `game:ended` to the sender only, with the stored result:
+   - `reason` is the stored reason, except that a game abandoned because **this** user disconnected is reported as `'connection_lost'`
+   - `winnerId` and `gameState` as stored
+
+`game:sync` is read-only for the game and safe to receive repeatedly.
+
+The `disconnect` of the old socket and the `connect` of the new one can arrive in either order. The "another socket is connected" check on disconnect and the timer cancel on sync together make both orders safe.
 
 ---
 
@@ -948,6 +1068,7 @@ Only confirmed turn results are shared after submission.
 ## On connect
 
 - mark `socketConnected = true`
+- if there is an active game and no end result, emit `game:sync` with its `gameId`
 
 ## On disconnect
 
@@ -976,6 +1097,11 @@ Only confirmed turn results are shared after submission.
 
 - replace `activeGame` entirely with latest server snapshot
 - if current user is no longer active player, ensure local turn UI becomes inactive/reset
+
+## On `game:opponent-status`
+
+- `away`: show a short notice that the opponent lost connection and is expected back
+- `returned`: hide the notice
 
 ## On `game:ended`
 

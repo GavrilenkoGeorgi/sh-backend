@@ -1,8 +1,14 @@
 import { Server, type Socket } from 'socket.io'
 
-import { type SocketUser } from '../../modules/multiplayer/types/multiplayer.types'
+import {
+  type GameOpponentStatusPayload,
+  type SocketUser,
+} from '../../modules/multiplayer/types/multiplayer.types'
+import { getReconnectGraceMs } from '../../constants/multiplayer'
 import { gameService } from '../../modules/multiplayer/services/game.service'
 import { inviteService } from '../../modules/multiplayer/services/invite.service'
+import { disconnectGraceService } from '../services/disconnectGrace.service'
+import { emitToUser } from '../services/emit'
 import { presenceService } from '../services/presence.service'
 
 // not awaited by callers: a failed write must not break the socket flow
@@ -40,34 +46,62 @@ export function registerPresenceHandlers(io: Server, socket: Socket): void {
     recordLastSeen(authenticatedUser.id)
 
     try {
-      const endedGames = await gameService.endActiveGamesForDisconnectedUser(
+      const activeGames = await gameService.findActiveGamesForUser(
         authenticatedUser.id,
       )
 
-      for (const endedGame of endedGames) {
-        emitToUser(
+      // the user may have reconnected while the games were being loaded,
+      // in which case the new socket takes over and no grace period is needed
+      if (presenceService.isUserOnline(authenticatedUser.id)) {
+        return
+      }
+
+      for (const activeGame of activeGames) {
+        startReconnectGrace(
           io,
-          endedGame.remainingUserId,
-          'game:ended',
-          endedGame.payload,
+          activeGame.gameId,
+          authenticatedUser.id,
+          activeGame.opponentId,
         )
       }
     } catch (error) {
-      // keep disconnect flow resilient even if game cleanup fails
-      console.error('failed to handle multiplayer disconnect cleanup', error)
+      // keep disconnect flow resilient even if game lookup fails
+      console.error('failed to start multiplayer reconnect grace', error)
     }
   })
 }
 
-// TODO: emitToUser is duplicated in invite.handlers.ts and multiplayerController.ts, extract a shared helper into src/socket/services/
-function emitToUser(
+// a disconnect no longer ends the game at once: the opponent is told the
+// player is away and the game is only abandoned if the player does not return
+function startReconnectGrace(
   io: Server,
-  userId: string,
-  event: string,
-  payload: unknown,
+  gameId: string,
+  disconnectedUserId: string,
+  opponentId: string,
 ): void {
-  const socketIds = presenceService.getSocketIdsByUserId(userId)
-  for (const socketId of socketIds) {
-    io.to(socketId).emit(event, payload)
+  const graceEndsAt = disconnectGraceService.start(
+    gameId,
+    disconnectedUserId,
+    getReconnectGraceMs(),
+    async () => {
+      const gameEnded = await gameService.abandonGameForDisconnect(
+        gameId,
+        disconnectedUserId,
+      )
+
+      // the game is over either way, so the other player's timer is pointless
+      disconnectGraceService.cancelAllForGame(gameId)
+
+      if (gameEnded) {
+        emitToUser(io, opponentId, 'game:ended', gameEnded)
+      }
+    },
+  )
+
+  const opponentStatus: GameOpponentStatusPayload = {
+    gameId,
+    status: 'away',
+    graceEndsAt: graceEndsAt.toISOString(),
   }
+  emitToUser(io, opponentId, 'game:opponent-status', opponentStatus)
 }

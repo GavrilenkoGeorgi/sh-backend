@@ -14,6 +14,8 @@ import type {
   GameStateUpdatedPayload,
   GameEndedPayload,
   GameEndReason,
+  PersistedGameEndReason,
+  StoredGameEndReason,
   TurnMoveInput,
   BasicUser,
   MultiplayerScoreCard,
@@ -23,6 +25,14 @@ export interface SubmitTurnResult {
   stateUpdated: GameStateUpdatedPayload
   gameEnded: GameEndedPayload | null
 }
+
+export type GameSyncResult =
+  | {
+      kind: 'active'
+      opponentId: string
+      stateUpdated: GameStateUpdatedPayload
+    }
+  | { kind: 'ended'; gameEnded: GameEndedPayload }
 
 const ALL_CATEGORIES: ScoreCategory[] = [
   'ones',
@@ -190,49 +200,6 @@ class GameService {
     }
   }
 
-  async endActiveGamesForDisconnectedUser(
-    disconnectedUserId: string,
-  ): Promise<Array<{ remainingUserId: string; payload: GameEndedPayload }>> {
-    const activeGames = await MultiplayerGame.find({
-      status: 'active',
-      $or: [
-        { player1Id: disconnectedUserId },
-        { player2Id: disconnectedUserId },
-      ],
-    })
-
-    const endedGames: Array<{
-      remainingUserId: string
-      payload: GameEndedPayload
-    }> = []
-
-    for (const game of activeGames) {
-      const remainingUserId =
-        game.player1Id === disconnectedUserId ? game.player2Id : game.player1Id
-
-      game.status = 'abandoned'
-      game.endedReason = 'disconnect'
-      game.winnerId = remainingUserId
-
-      await game.save()
-      await this.persistResultsForEndedGame(game, 'opponent_disconnected')
-
-      const gameState = this.buildGameState(game)
-
-      endedGames.push({
-        remainingUserId,
-        payload: {
-          gameId: gameState.gameId,
-          reason: 'opponent_disconnected',
-          winnerId: game.winnerId,
-          gameState,
-        },
-      })
-    }
-
-    return endedGames
-  }
-
   async handleSchoolFailed(
     gameId: string,
     playerId: string,
@@ -283,6 +250,137 @@ class GameService {
     return {
       gameId: gameState.gameId,
       reason: 'school_incomplete',
+      winnerId: opponentId,
+      gameState,
+    }
+  }
+
+  // returns null for a game that is already over, so late or duplicate forfeits stay silent
+  async forfeitGame(
+    gameId: string,
+    playerId: string,
+  ): Promise<GameEndedPayload | null> {
+    return this.endGameWithoutPlayer(gameId, playerId, {
+      status: 'finished',
+      endedReason: 'forfeit',
+      resultReason: 'forfeit',
+    })
+  }
+
+  // called when the reconnect grace period runs out, null means the game is already over
+  async abandonGameForDisconnect(
+    gameId: string,
+    disconnectedUserId: string,
+  ): Promise<GameEndedPayload | null> {
+    return this.endGameWithoutPlayer(gameId, disconnectedUserId, {
+      status: 'abandoned',
+      endedReason: 'disconnect',
+      resultReason: 'opponent_disconnected',
+    })
+  }
+
+  async findActiveGamesForUser(
+    userId: string,
+  ): Promise<Array<{ gameId: string; opponentId: string }>> {
+    const activeGames = await MultiplayerGame.find({
+      status: 'active',
+      $or: [{ player1Id: userId }, { player2Id: userId }],
+    }).select('player1Id player2Id')
+
+    return activeGames.map((game) => ({
+      gameId: game._id.toString(),
+      opponentId: game.player1Id === userId ? game.player2Id : game.player1Id,
+    }))
+  }
+
+  // read-only, so it is safe to call repeatedly after every socket reconnect
+  async getSyncResult(gameId: string, userId: string): Promise<GameSyncResult> {
+    const game = await MultiplayerGame.findById(gameId)
+    if (!game) {
+      throw new Error('Game not found')
+    }
+
+    const isPlayer1 = game.player1Id === userId
+    const isPlayer2 = game.player2Id === userId
+    if (!isPlayer1 && !isPlayer2) {
+      throw new Error('You are not a player in this game')
+    }
+
+    const gameState = this.buildGameState(game)
+
+    if (game.status === 'active') {
+      return {
+        kind: 'active',
+        opponentId: isPlayer1 ? game.player2Id : game.player1Id,
+        stateUpdated: { gameId: gameState.gameId, gameState },
+      }
+    }
+
+    return {
+      kind: 'ended',
+      gameEnded: {
+        gameId: gameState.gameId,
+        reason: this.resolveSyncEndReason(game, userId),
+        winnerId: game.winnerId,
+        gameState,
+      },
+    }
+  }
+
+  // ends an active game in favour of the opponent of leavingPlayerId
+  private async endGameWithoutPlayer(
+    gameId: string,
+    leavingPlayerId: string,
+    outcome: {
+      status: 'finished' | 'abandoned'
+      endedReason: StoredGameEndReason
+      resultReason: PersistedGameEndReason
+    },
+  ): Promise<GameEndedPayload | null> {
+    const existingGame = await MultiplayerGame.findById(gameId)
+    if (!existingGame) {
+      throw new Error('Game not found')
+    }
+
+    const isPlayer1 = existingGame.player1Id === leavingPlayerId
+    const isPlayer2 = existingGame.player2Id === leavingPlayerId
+    if (!isPlayer1 && !isPlayer2) {
+      throw new Error('You are not a player in this game')
+    }
+
+    if (existingGame.status !== 'active') {
+      return null
+    }
+
+    const opponentId = isPlayer1
+      ? existingGame.player2Id
+      : existingGame.player1Id
+
+    // the status filter makes the transition atomic, so only the first of
+    // two racing game endings (forfeit, turn, disconnect) is applied
+    const game = await MultiplayerGame.findOneAndUpdate(
+      { _id: gameId, status: 'active' },
+      {
+        $set: {
+          status: outcome.status,
+          winnerId: opponentId,
+          endedReason: outcome.endedReason,
+        },
+      },
+      { returnDocument: 'after' },
+    )
+
+    if (!game) {
+      return null
+    }
+
+    await this.persistResultsForEndedGame(game, outcome.resultReason)
+
+    const gameState = this.buildGameState(game)
+
+    return {
+      gameId: gameState.gameId,
+      reason: outcome.resultReason,
       winnerId: opponentId,
       gameState,
     }
@@ -445,7 +543,7 @@ class GameService {
 
   private async persistResultsForEndedGame(
     game: MultiplayerGameDocument,
-    reason: GameEndReason,
+    reason: PersistedGameEndReason,
   ): Promise<void> {
     const player1State = game.players.get(game.player1Id)
     const player2State = game.players.get(game.player2Id)
@@ -521,6 +619,27 @@ class GameService {
           `Failed to link multiplayer result to user ${playerToPersist.playerId}`,
         )
       }
+    }
+  }
+
+  // stored reasons use hyphens, client reasons use underscores
+  private resolveSyncEndReason(
+    game: MultiplayerGameDocument,
+    userId: string,
+  ): GameEndReason {
+    switch (game.endedReason) {
+      case 'completed':
+        return 'completed'
+      case 'school-incomplete':
+        return 'school_incomplete'
+      case 'forfeit':
+        return 'forfeit'
+      default:
+        // abandoned by a disconnect: the winner is the player who stayed,
+        // so anyone else is the one who lost the connection
+        return game.winnerId === userId
+          ? 'opponent_disconnected'
+          : 'connection_lost'
     }
   }
 
