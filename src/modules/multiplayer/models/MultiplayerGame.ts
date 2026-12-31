@@ -3,6 +3,7 @@ import { Schema, model, type Document } from 'mongoose'
 import type {
   MultiplayerGameStatus,
   MultiplayerPlayerState,
+  StoredGameEndReason,
   TurnMoveRecord,
 } from '../types/multiplayer.types'
 
@@ -15,7 +16,7 @@ export interface MultiplayerGameDocument extends Document {
   turnNumber: number
   moves: TurnMoveRecord[]
   winnerId?: string | null
-  endedReason?: 'completed' | 'disconnect' | 'school-incomplete'
+  endedReason?: StoredGameEndReason
   createdAt: Date
   updatedAt: Date
 }
@@ -64,7 +65,7 @@ const MultiplayerGameSchema = new Schema<MultiplayerGameDocument>(
     winnerId: { type: String, default: null },
     endedReason: {
       type: String,
-      enum: ['completed', 'disconnect', 'school-incomplete'],
+      enum: ['completed', 'disconnect', 'school-incomplete', 'forfeit'],
       default: undefined,
     },
   },

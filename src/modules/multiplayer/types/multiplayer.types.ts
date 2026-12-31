@@ -62,9 +62,20 @@ export interface OutgoingInvitePayload {
 // game statuses
 export type MultiplayerGameStatus = 'active' | 'finished' | 'abandoned'
 
-// game end reasons
+// game end reasons sent to clients
 export type GameEndReason =
-  'completed' | 'opponent_disconnected' | 'school_incomplete'
+  | 'completed'
+  | 'opponent_disconnected'
+  | 'school_incomplete'
+  | 'forfeit'
+  | 'connection_lost'
+
+// connection_lost is only a game:sync reply value, it is never stored
+export type PersistedGameEndReason = Exclude<GameEndReason, 'connection_lost'>
+
+// values stored in the game document, not to be confused with GameEndReason
+export type StoredGameEndReason =
+  'completed' | 'disconnect' | 'school-incomplete' | 'forfeit'
 
 // category keys matching existing frontend scoring logic
 export type SchoolCombination =
@@ -135,7 +146,7 @@ export interface MultiplayerGameState {
   turnNumber: number
   players: Record<string, MultiplayerPlayerState>
   winnerId?: string | null
-  endedReason?: 'completed' | 'disconnect' | 'school-incomplete'
+  endedReason?: StoredGameEndReason
 }
 
 // server -> client payloads for game lifecycle
@@ -162,4 +173,20 @@ export interface GameEndedPayload {
 export interface GameSubmitTurnPayload {
   gameId: string
   move: TurnMoveInput
+}
+
+export interface GameForfeitPayload {
+  gameId: string
+}
+
+export interface GameSyncPayload {
+  gameId: string
+}
+
+// server -> client, tells a player whether the opponent is connected
+export interface GameOpponentStatusPayload {
+  gameId: string
+  status: 'away' | 'returned'
+  // ISO date, only for 'away'
+  graceEndsAt?: string
 }

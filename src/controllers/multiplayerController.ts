@@ -30,7 +30,7 @@ function getDeclineErrorStatus(error: unknown): number | undefined {
   return undefined
 }
 
-// TODO: emitToUser is duplicated in the socket handlers, extract a shared helper into src/socket/services/
+// TODO: same as emitToUser in src/socket/services/emit.ts, replace this copy with the shared helper
 // notify every active socket of a user, same as the socket handlers do
 function emitToUser(userId: string, event: string, payload: unknown): void {
   const io = getIO()
